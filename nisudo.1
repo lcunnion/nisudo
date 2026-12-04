@@ -1,0 +1,80 @@
+.TH NISUDO 1
+.SH NAME
+nisudo \- manage temporary passwordless sudo
+.SH SYNOPSIS
+.B nisudo
+.RI [ user ]
+.RI [ minutes ]
+.br
+.B nisudo \-u
+.I user
+.RI [ minutes ]
+.br
+.B nisudo
+.RB { \-l | \-r }
+.RI [ user ]
+.br
+.B nisudo
+.RB { \-l | \-r }
+.B \-u
+.I user
+.br
+.B nisudo \-\-status
+.SH DESCRIPTION
+Create or replace a temporary sudoers grant that permits a local account
+to run any command through sudo without a password.
+The account defaults to the invoking user.
+The duration defaults to 60 minutes.
+Specify a whole number of minutes from 1 through 52560.
+A single numeric operand is interpreted as a duration.
+Use
+.B \-u
+for an account name made up entirely of digits.
+.PP
+The command uses sudo to obtain administrator privileges.
+Grants apply to the selected account across its sessions and clear on reboot.
+Sudo ignores timed grants after their deadlines.
+Revocation affects future sudo requests.
+Commands already running and other sudoers rules remain in effect.
+.SH OPTIONS
+.TP
+.BI "\-u " user
+Select the account receiving or losing the grant.
+.TP
+.B \-l
+Revoke the grant when the invoking user's systemd-logind login session ends.
+Use this option from a registered login such as SSH or a system console.
+Closing a shell inside a larger login session does not end that login.
+.TP
+.B \-r
+Remove the selected account's nisudo grant.
+Run
+.B sudo \-k
+as that account to discard its current sudo authentication cache.
+.TP
+.B \-\-status
+List active nisudo grants with time remaining or the label
+"until session ends".
+Expired timed grants are omitted.
+This option takes no user or duration.
+.SH EXAMPLES
+.nf
+nisudo
+nisudo alice 15
+nisudo \-u alice 15
+nisudo \-l
+nisudo \-\-status
+nisudo \-r \-u alice
+.fi
+.SH FILES
+.TP
+.I /etc/sudoers.d/zz-nisudo
+Sudoers include directive installed when a grant is first created.
+.TP
+.I /run/nisudo/grants
+Volatile sudoers fragments, one per user ID.
+.SH SEE ALSO
+.BR sudo (8),
+.BR sudoers (5),
+.BR visudo (8),
+.BR loginctl (1)
