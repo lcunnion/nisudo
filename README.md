@@ -4,7 +4,6 @@ a tool of dubious wisdom for granting non-interactive sudo to non-sudo user acco
 
 
 
-| | |
 | :--- | :--- |
 | **execution**| **results**|
 | nisudo | Grant me 60 minutes 
