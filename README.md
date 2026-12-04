@@ -13,4 +13,4 @@ a tool of dubious wisdom for granting non-interactive sudo to non-sudo user acco
 | nisudo -u Alice 30 | Same, using -u 
 | nisudo -l | Grant me access until this login ends
 | nisudo -r -u alice | Remove alice's grant
-| nisudo --status | USER    REMAINING <br> alice   0h 42m 18s <br> pi      until session ends
+| nisudo --status | USER....REMAINING <br>alice...0h 42m 18s <br> pi......until session ends
