@@ -1,0 +1,251 @@
+#!/usr/bin/python3 -I
+import argparse
+import datetime as dt
+import fcntl
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+PROGRAM = "/usr/local/bin/nisudo"
+RUNTIME = Path("/run/nisudo")
+GRANTS = RUNTIME / "grants"
+INCLUDE = Path("/etc/sudoers.d/zz-nisudo")
+DIRECTIVE = f"@includedir {GRANTS}\n"
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def session_info(session):
+    result = run(
+        "/usr/bin/loginctl", "show-session", session,
+        "-p", "Id", "-p", "User", "-p", "State", "-p", "Scope",
+        capture_output=True,
+    )
+    return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+
+def lock():
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    fd = (RUNTIME / "lock").open("a")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def publish(path, contents):
+    with tempfile.NamedTemporaryFile(
+        mode="w", dir=path.parent, prefix=".", delete=False
+    ) as temp:
+        staging = Path(temp.name)
+        try:
+            temp.write(contents)
+            temp.close()
+            staging.chmod(0o440)
+            run("/usr/sbin/visudo", "-c", "-q", "-f", staging)
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
+
+
+def ensure_include():
+    GRANTS.mkdir(mode=0o700, exist_ok=True)
+    created = not INCLUDE.exists()
+    if created:
+        publish(INCLUDE, DIRECTIVE)
+    try:
+        if INCLUDE.read_text() != DIRECTIVE:
+            raise ValueError(f"Unexpected contents in {INCLUDE}")
+        check = run(
+            "/usr/sbin/visudo", "-c", capture_output=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        if f"{INCLUDE}: parsed OK" not in check.stdout.splitlines():
+            raise ValueError(f"The active sudoers configuration must include {INCLUDE}")
+    except Exception:
+        if created:
+            INCLUDE.unlink()
+        raise
+
+
+def owns_grant(path, token):
+    try:
+        with path.open() as grant:
+            return grant.readline() == f"# {token}\n"
+    except FileNotFoundError:
+        return False
+
+
+def watch(path, token, session, owner):
+    while True:
+        with lock():
+            if not owns_grant(path, token):
+                return
+        info = session_info(session)
+        if info.get("User") != owner or info.get("State") not in ("active", "online"):
+            return
+        time.sleep(1)
+
+
+def show_status():
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = []
+    for path in GRANTS.glob("*"):
+        if not re.fullmatch(r"[0-9]+", path.name):
+            continue
+        rule = re.fullmatch(
+            rf"# [0-9a-f]{{32}}\n#{path.name} ALL=\(ALL:ALL\) "
+            r"(?:NOTAFTER=([0-9]{14}Z) )?NOPASSWD: ALL\n",
+            path.read_text(),
+        )
+        if rule is None:
+            raise ValueError(f"Unrecognized nisudo grant in {path}")
+
+        deadline = rule.group(1)
+        remaining = "until session ends"
+        if deadline is not None:
+            end = dt.datetime.strptime(deadline, "%Y%m%d%H%M%SZ").replace(
+                tzinfo=dt.timezone.utc
+            )
+            seconds = math.ceil((end - now).total_seconds())
+            if seconds <= 0:
+                continue
+            hours, seconds = divmod(seconds, 3600)
+            minutes, seconds = divmod(seconds, 60)
+            remaining = f"{hours}h {minutes:02d}m {seconds:02d}s"
+
+        try:
+            name = pwd.getpwuid(int(path.name)).pw_name
+        except KeyError:
+            name = f"UID {path.name}"
+        rows.append((name, remaining))
+
+    if not rows:
+        print("No active nisudo grants.")
+        return
+    print("USER\tREMAINING")
+    for name, remaining in sorted(rows):
+        print(f"{name}\t{remaining}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Manage temporary passwordless sudo.")
+    parser.add_argument("-u", metavar="USER", help="account receiving the grant")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("-l", action="store_true", help="expire when this login ends")
+    mode.add_argument("-r", action="store_true", help="remove the account's grant")
+    mode.add_argument("--status", action="store_true", help="list active nisudo grants")
+    parser.add_argument("user_or_minutes", nargs="?")
+    parser.add_argument("minutes", nargs="?")
+    args = parser.parse_args()
+
+    if args.status and any(
+        value is not None for value in (args.u, args.user_or_minutes, args.minutes)
+    ):
+        parser.error("--status takes no user or duration")
+
+    user, duration = args.u, args.minutes
+    first = args.user_or_minutes
+    if first is not None:
+        if first.isascii() and first.isdecimal() and duration is None:
+            duration = first
+        elif user is None:
+            user = first
+        else:
+            parser.error("specify the user once")
+
+    if duration is not None and (args.l or args.r):
+        parser.error("duration applies only to timed grants")
+    if duration is not None and not re.fullmatch("[0-9]{1,5}", duration):
+        parser.error("duration must be a whole number of minutes")
+
+    minutes = 60 if duration is None else int(duration)
+    if not 1 <= minutes <= 52560:
+        parser.error("duration must be between 1 and 52560 minutes")
+    return args, user, minutes
+
+
+def start_session_watch(uid, token, caller):
+    info = session_info("self")
+    session, scope = info.get("Id", ""), info.get("Scope", "")
+    if (
+        info.get("User") != caller
+        or info.get("State") not in ("active", "online")
+        or not re.fullmatch("[a-zA-Z0-9]+", session)
+        or scope != f"session-{session}.scope"
+    ):
+        raise ValueError("Run -l from a logind-managed login owned by the invoking user.")
+
+    run(
+        "/usr/bin/systemd-run", "--quiet", "--collect",
+        f"--unit=nisudo-{token}", "--property=Type=exec",
+        f"--property=BindsTo={scope}", f"--property=After={scope}",
+        f"--property=ExecStopPost={PROGRAM} --cleanup {uid} {token}",
+        PROGRAM, "--watch", uid, token, session, caller,
+    )
+    return session
+
+
+def main():
+    # Keep internal commands compatible with existing logout watchers.
+    if os.geteuid() == 0 and len(sys.argv) in (4, 6):
+        op, uid, token, *extra = sys.argv[1:]
+        if re.fullmatch("[0-9]+", uid) and re.fullmatch("[0-9a-f]{32}", token):
+            path = GRANTS / uid
+            if op == "--watch" and len(extra) == 2:
+                return watch(path, token, *extra)
+            if op == "--cleanup" and not extra:
+                with lock():
+                    if owns_grant(path, token):
+                        path.unlink()
+                return
+
+    args, user, minutes = parse_args()
+    if os.geteuid() != 0:
+        os.execv("/usr/bin/sudo", ["sudo", "--", PROGRAM, *sys.argv[1:]])
+
+    if args.status:
+        with lock():
+            show_status()
+        return
+
+    caller = os.environ.get("SUDO_UID", "0")
+    account = pwd.getpwnam(user) if user is not None else pwd.getpwuid(int(caller))
+    uid = str(account.pw_uid)
+    path = GRANTS / uid
+
+    with lock():
+        if args.r:
+            path.unlink(missing_ok=True)
+            print(f"Removed any nisudo grant for {account.pw_name}.")
+            return
+
+        ensure_include()
+        token = secrets.token_hex(16)
+        if args.l:
+            session = start_session_watch(uid, token, caller)
+            expires = ""
+            description = f"until login session {session} ends"
+        else:
+            end = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)
+            expires = f"NOTAFTER={end:%Y%m%d%H%M%SZ} "
+            description = f"until {end:%Y-%m-%d %H:%M:%S} UTC"
+
+        publish(path, f"# {token}\n#{uid} ALL=(ALL:ALL) {expires}NOPASSWD: ALL\n")
+        print(f"Passwordless sudo for {account.pw_name} {description}.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        print(f"nisudo: {getattr(exc, 'stderr', None) or exc}", file=sys.stderr)
+        sys.exit(1)
